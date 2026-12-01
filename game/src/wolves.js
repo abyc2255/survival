@@ -1,101 +1,104 @@
-// The wolves of Embervale: they come with the dark, circle the firelight,
-// and brave it only when the prey is close. They are the reason the fire
-// matters — and the reason the axe does too.
+// The wolves: what comes out of the dark. They spawn at dusk, run the player
+// down, and slow inside a campfire's light — which is why the fire matters.
+// Pure state work, no DOM, so the headless autopilot fights the same wolves.
 import {
-  WORLD_WIDTH,
-  WORLD_HEIGHT,
+  CAMPFIRE_RADIUS,
+  CAMPFIRE_WOLF_SLOW,
+  WOLF_ATTACK_COOLDOWN,
+  WOLF_DAMAGE,
+  WOLF_HP,
+  WOLF_RADIUS,
   WOLF_SPEED,
-  WOLF_HEALTH,
-  WOLF_BITE_DAMAGE,
-  WOLF_BITE_RANGE,
-  WOLF_BITE_COOLDOWN,
-  FIRE_KEEP_AWAY,
+  WORLD_HEIGHT,
+  WORLD_WIDTH,
 } from './config.js';
-import { dist, nearestFire } from './world.js';
 
-export function spawnNightWolves(world, count) {
-  const s = world.state;
-  const p = s.player;
+function clamp(value, min, max) {
+  return value < min ? min : value > max ? max : value;
+}
+
+// One more wolf each night: night 1 brings two, night 2 three, night 3 four.
+// They come in from the treeline, never on top of the player.
+export function spawnNightWolves(state, random) {
+  const count = state.day + 1;
   for (let i = 0; i < count; i += 1) {
-    // Pick an edge point far from the player, so the threat arrives on screen.
     let x = 0;
     let y = 0;
-    let tries = 0;
-    do {
-      const edge = world.random.int(4);
-      if (edge === 0) {
-        x = world.random.range(60, WORLD_WIDTH - 60);
-        y = 70;
-      } else if (edge === 1) {
-        x = world.random.range(60, WORLD_WIDTH - 60);
-        y = WORLD_HEIGHT - 70;
-      } else if (edge === 2) {
-        x = 70;
-        y = world.random.range(60, WORLD_HEIGHT - 60);
-      } else {
-        x = WORLD_WIDTH - 70;
-        y = world.random.range(60, WORLD_HEIGHT - 60);
-      }
-      tries += 1;
-    } while (dist(x, y, p.x, p.y) < 520 && tries < 12);
-    s.wolves.push({
-      x,
-      y,
-      health: WOLF_HEALTH,
-      biteTimer: world.random.range(0, 0.6),
-      flash: 0,
-      dead: false,
-      phase: world.random.range(0, Math.PI * 2),
-    });
+    for (let tries = 0; tries < 20; tries += 1) {
+      const edge = random.int(0, 3);
+      if (edge === 0) { x = random.range(40, WORLD_WIDTH - 40); y = 40; }
+      else if (edge === 1) { x = random.range(40, WORLD_WIDTH - 40); y = WORLD_HEIGHT - 40; }
+      else if (edge === 2) { x = 40; y = random.range(40, WORLD_HEIGHT - 40); }
+      else { x = WORLD_WIDTH - 40; y = random.range(40, WORLD_HEIGHT - 40); }
+      if (Math.hypot(x - state.player.x, y - state.player.y) > 320) break;
+    }
+    state.wolves.push({ x, y, hp: WOLF_HP, cooldown: 0, angle: 0 });
+  }
+  state.events.push({ type: 'howl' });
+}
+
+function nearFire(state, x, y) {
+  for (const s of state.structures) {
+    if (s.kind === 'campfire' && Math.hypot(s.x - x, s.y - y) < CAMPFIRE_RADIUS) return true;
+  }
+  return false;
+}
+
+function pushOutOfWolf(w, x, y, radius) {
+  const dx = w.x - x;
+  const dy = w.y - y;
+  const d = Math.hypot(dx, dy);
+  const min = radius + WOLF_RADIUS;
+  if (d > 0.001 && d < min) {
+    w.x = x + (dx / d) * min;
+    w.y = y + (dy / d) * min;
+  } else if (d <= 0.001) {
+    w.x = x + min;
   }
 }
 
-export function updateWolves(world, dt) {
-  const s = world.state;
-  const p = s.player;
-  for (const w of s.wolves) {
-    if (w.dead) continue;
-    if (w.flash > 0) w.flash -= dt;
-    if (w.biteTimer > 0) w.biteTimer -= dt;
-    const dPlayer = dist(w.x, w.y, p.x, p.y);
-    const fire = nearestFire(s, w.x, w.y);
-    let tx = p.x;
-    let ty = p.y;
+export function updateWolves(state, dt) {
+  const p = state.player;
+  state.wolves = state.wolves.filter((w) => !w.dead);
+  for (const w of state.wolves) {
+    const dx = p.x - w.x;
+    const dy = p.y - w.y;
+    const d = Math.hypot(dx, dy) || 1;
+    w.angle = Math.atan2(dy, dx);
     let speed = WOLF_SPEED;
-    // A wolf keeps its distance from a campfire — unless the prey is huddled
-    // right beside it, and then hunger wins over fear.
-    if (fire && fire.d < FIRE_KEEP_AWAY && dPlayer > 110) {
-      const away = Math.atan2(w.y - fire.fire.y, w.x - fire.fire.x);
-      tx = w.x + Math.cos(away) * 120;
-      ty = w.y + Math.sin(away) * 120;
-      speed = WOLF_SPEED * 0.55;
+    if (nearFire(state, w.x, w.y)) speed *= CAMPFIRE_WOLF_SLOW;
+    w.x = clamp(w.x + (dx / d) * speed * dt, WOLF_RADIUS, WORLD_WIDTH - WOLF_RADIUS);
+    w.y = clamp(w.y + (dy / d) * speed * dt, WOLF_RADIUS, WORLD_HEIGHT - WOLF_RADIUS);
+    for (const s of state.structures) {
+      if (s.kind === 'barricade') pushOutOfWolf(w, s.x, s.y, 20);
     }
-    // Barricades are solid: slide along them instead of through them.
-    for (const st of s.structures) {
-      if (st.kind !== 'barricade') continue;
-      const d = dist(w.x, w.y, st.x, st.y);
-      if (d < 52 && d > 0.01) {
-        const push = (52 - d) / d;
-        w.x += (w.x - st.x) * push;
-        w.y += (w.y - st.y) * push;
-      }
-    }
-    const dx = tx - w.x;
-    const dy = ty - w.y;
-    const d = Math.hypot(dx, dy);
-    if (d > 1) {
-      w.x += (dx / d) * speed * dt;
-      w.y += (dy / d) * speed * dt;
-    }
-    w.x = Math.max(30, Math.min(WORLD_WIDTH - 30, w.x));
-    w.y = Math.max(30, Math.min(WORLD_HEIGHT - 30, w.y));
-    // In reach and off cooldown, the wolf bites.
-    if (dPlayer <= WOLF_BITE_RANGE && w.biteTimer <= 0) {
-      w.biteTimer = WOLF_BITE_COOLDOWN;
-      p.health -= WOLF_BITE_DAMAGE;
-      p.hurtTimer = 0.4;
-      s.lastHarm = 'slain';
+    for (const t of state.trees) if (t.alive) pushOutOfWolf(w, t.x, t.y, 16);
+    w.cooldown = Math.max(0, w.cooldown - dt);
+    if (d < 26 && w.cooldown <= 0) {
+      w.cooldown = WOLF_ATTACK_COOLDOWN;
+      p.health -= WOLF_DAMAGE;
+      p.x = clamp(p.x + (dx / d) * 8, 14, WORLD_WIDTH - 14);
+      p.y = clamp(p.y + (dy / d) * 8, 14, WORLD_HEIGHT - 14);
+      state.events.push({ type: 'hurt' });
     }
   }
-  s.wolves = s.wolves.filter((w) => !w.dead);
+  // Keep the pack from stacking on one spot.
+  for (let i = 0; i < state.wolves.length; i += 1) {
+    for (let j = i + 1; j < state.wolves.length; j += 1) {
+      const a = state.wolves[i];
+      const b = state.wolves[j];
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 0.001 && d < WOLF_RADIUS * 2) {
+        const push = (WOLF_RADIUS * 2 - d) / 2;
+        const nx = dx / d;
+        const ny = dy / d;
+        a.x -= nx * push;
+        a.y -= ny * push;
+        b.x += nx * push;
+        b.y += ny * push;
+      }
+    }
+  }
 }
