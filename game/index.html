@@ -5,38 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Embervale — a survival game</title>
 <style>
-  html, body {
-    margin: 0;
-    padding: 0;
-    background: #0d120b;
-    overflow: hidden;
-  }
-  #game {
-    display: block;
-    width: 100vw;
-    height: 100vh;
-    object-fit: contain;
-    background: #557f43;
-  }
+  html, body { margin: 0; padding: 0; height: 100%; background: #10160e; overflow: hidden; }
+  #game { display: block; width: 100vw; height: 100vh; }
   #status {
-    position: fixed;
-    top: 10px;
-    left: 50%;
-    transform: translateX(-50%);
-    padding: 8px 16px;
-    background: rgba(12, 18, 12, 0.72);
-    color: #f2ead8;
-    font: 15px sans-serif;
-    border: 1px solid rgba(242, 234, 216, 0.25);
-    border-radius: 4px;
-    white-space: nowrap;
+    position: fixed; left: 0; right: 0; bottom: 0;
+    padding: 8px 16px; box-sizing: border-box;
+    background: rgba(8, 12, 8, 0.72); color: #f2ead8;
+    font: 14px system-ui, -apple-system, sans-serif; text-align: center;
     pointer-events: none;
   }
 </style>
 </head>
 <body>
-<canvas id="game" width="1280" height="720"></canvas>
-<div id="status">Embervale — press Enter to begin. Gather wood and stone, and build a fire before dark.</div>
+<canvas id="game"></canvas>
+<div id="status">Embervale — loading…</div>
 <script type="module" src="./src/main.js"></script>
 </body>
 </html>
