@@ -1,216 +1,227 @@
-// Embervale's world: the valley, its trees and stones, the day-night clock, and the
-// survivor's needs. One step advances everything by a fixed slice of time; the renderer
-// only paints what this file holds, so the same seed and inputs always reach the same state.
-
-import { BUILD, DAY, GATHER, PLAYER, STEP, WOLF, WORLD, WORLD_GEN } from './config.js';
+// Embervale's world: the valley itself, its clock, and the rules that wear the
+// player down. Everything the game simulates lives in one state object, built
+// from the seeded random source so the same seed always grows the same valley.
+import {
+  WORLD_WIDTH,
+  WORLD_HEIGHT,
+  DAY_SECONDS,
+  DUSK_START,
+  NIGHT_START,
+  WIN_DAY,
+  FIRE_RADIUS,
+  HUNGER_DRAIN,
+  WARMTH_NIGHT_DRAIN,
+  WARMTH_FIRE_GAIN,
+  WARMTH_DAY_GAIN,
+  HEALTH_STARVE_DRAIN,
+  HEALTH_FREEZE_DRAIN,
+  HEALTH_REGEN,
+  BERRIES_PER_BUSH,
+} from './config.js';
 import { updatePlayer } from './player.js';
-import { spawnPack, updateWolves } from './wolves.js';
+import { updateWolves, spawnNightWolves } from './wolves.js';
 
-export const EVENT_OVER = 1;
-export const EVENT_WIN = 2;
-export const EVENT_HIT = 4;
-export const EVENT_GATHER = 8;
-export const EVENT_BUILD = 16;
-export const EVENT_EAT = 32;
-
-/** How much light the world has at this point in the day: 1 at noon, ~0.15 at deep night. */
-export function daylight(timeOfDay) {
-  if (timeOfDay < DAY.duskStart) return 1;
-  if (timeOfDay < DAY.nightStart) {
-    const f = (timeOfDay - DAY.duskStart) / (DAY.nightStart - DAY.duskStart);
-    return 1 - 0.78 * f;
-  }
-  if (timeOfDay < DAY.dawnStart) {
-    const f = (timeOfDay - DAY.nightStart) / (DAY.dawnStart - DAY.nightStart);
-    return 0.22 - 0.08 * Math.sin(f * Math.PI);
-  }
-  const f = (timeOfDay - DAY.dawnStart) / (1 - DAY.dawnStart);
-  return 0.22 + 0.78 * f;
+export function dist(ax, ay, bx, by) {
+  return Math.hypot(ax - bx, ay - by);
 }
 
-function scatter(rng, count, minGap, placed) {
-  const points = [];
+export function isNight(state) {
+  return state.timeOfDay >= NIGHT_START;
+}
+
+export function isDusk(state) {
+  return state.timeOfDay >= DUSK_START && state.timeOfDay < NIGHT_START;
+}
+
+// 1 at noon, 0 in the dead of night; the renderer and the HUD read this.
+export function lightLevel(state) {
+  const t = state.timeOfDay;
+  if (t < DUSK_START) return 1;
+  if (t < NIGHT_START) return 1 - ((t - DUSK_START) / (NIGHT_START - DUSK_START)) * 0.55;
+  if (t < 0.92) return 0.45 - ((t - NIGHT_START) / (0.92 - NIGHT_START)) * 0.2;
+  return 0.25 + ((t - 0.92) / 0.08) * 0.75;
+}
+
+export function nearestFire(state, x, y) {
+  let best = null;
+  let bestD = Infinity;
+  for (const s of state.structures) {
+    if (s.kind !== 'campfire') continue;
+    const d = dist(x, y, s.x, s.y);
+    if (d < bestD) {
+      bestD = d;
+      best = s;
+    }
+  }
+  return best ? { fire: best, d: bestD } : null;
+}
+
+function scatter(random, count, margin, minGap, avoidX, avoidY, avoidR) {
+  const spots = [];
   let guard = 0;
-  while (points.length < count && guard < count * 40) {
+  while (spots.length < count && guard < count * 60) {
     guard += 1;
-    const x = rng.range(60, WORLD.width - 60);
-    const y = rng.range(60, WORLD.height - 60);
-    const cx = WORLD.width / 2;
-    const cy = WORLD.height / 2;
-    if (Math.hypot(x - cx, y - cy) < WORLD_GEN.spawnClear) continue;
-    let clear = true;
-    for (const other of placed) {
-      if (Math.hypot(x - other.x, y - other.y) < minGap) {
-        clear = false;
+    const x = random.range(margin, WORLD_WIDTH - margin);
+    const y = random.range(margin, WORLD_HEIGHT - margin);
+    if (Math.hypot(x - avoidX, y - avoidY) < avoidR) continue;
+    let ok = true;
+    for (const s of spots) {
+      if (Math.hypot(x - s.x, y - s.y) < minGap) {
+        ok = false;
         break;
       }
     }
-    if (clear) points.push({ x, y });
+    if (ok) spots.push({ x, y });
   }
-  return points;
+  return spots;
 }
 
-export function createWorld(rng) {
-  const world = {
-    rng,
-    state: null,
+export function createWorld(random) {
+  const cx = WORLD_WIDTH / 2;
+  const cy = WORLD_HEIGHT / 2;
+  const trees = scatter(random, 16, 120, 110, cx, cy, 150).map((p, i) => ({
+    x: p.x,
+    y: p.y,
+    alive: true,
+    hits: 0,
+    lean: random.range(-0.12, 0.12),
+    size: random.range(0.85, 1.25),
+    id: i,
+  }));
+  const rocks = scatter(random, 12, 120, 100, cx, cy, 130).map((p, i) => ({
+    x: p.x,
+    y: p.y,
+    alive: true,
+    hits: 0,
+    size: random.range(0.8, 1.3),
+    corners: [0, 1, 2, 3, 4].map(() => random.range(0.7, 1.3)),
+    id: i,
+  }));
+  const bushes = scatter(random, 9, 120, 130, cx, cy, 120).map((p, i) => ({
+    x: p.x,
+    y: p.y,
+    berries: BERRIES_PER_BUSH,
+    size: random.range(0.9, 1.2),
+    id: i,
+  }));
+  const tufts = scatter(random, 90, 40, 30, cx, cy, 0).map((p) => ({
+    x: p.x,
+    y: p.y,
+    kind: random.pick(['grass', 'grass', 'grass', 'flower']),
+  }));
+  const state = {
+    day: 1,
+    timeOfDay: 0.08,
+    over: false,
+    won: false,
+    cause: null,
+    screen: 'title',
+    animTime: 0,
+    lastHarm: null,
+    nightSpawnedDay: 0,
+    message: '',
+    messageTimer: 0,
+    player: {
+      x: cx,
+      y: cy,
+      health: 100,
+      hunger: 100,
+      warmth: 100,
+      wood: 0,
+      stone: 0,
+      berries: 0,
+      meat: 0,
+      faceX: 0,
+      faceY: -1,
+      swingTimer: 0,
+      swing: 0,
+      hurtTimer: 0,
+    },
+    trees,
+    rocks,
+    bushes,
+    tufts,
+    wolves: [],
+    structures: [],
+    stats: { wood: 0, stone: 0, berries: 0, wolves: 0, fires: 0, walls: 0 },
   };
+  return { random, state };
+}
 
-  function freshState() {
-    const placed = [];
-    const trees = scatter(rng, WORLD_GEN.trees, 64, placed).map((p) => {
-      placed.push(p);
-      return { x: p.x, y: p.y, hits: 0, alive: true, size: rng.range(0.85, 1.2) };
-    });
-    const rocks = scatter(rng, WORLD_GEN.rocks, 70, placed).map((p) => {
-      placed.push(p);
-      return { x: p.x, y: p.y, hits: 0, alive: true, size: rng.range(0.8, 1.25) };
-    });
-    const bushes = scatter(rng, WORLD_GEN.bushes, 60, placed).map((p) => {
-      placed.push(p);
-      return { x: p.x, y: p.y, berries: GATHER.berriesPerBush, regrow: 0 };
-    });
-    const tufts = [];
-    for (let i = 0; i < WORLD_GEN.grassTufts; i += 1) {
-      tufts.push({ x: rng.range(20, WORLD.width - 20), y: rng.range(20, WORLD.height - 20), s: rng.range(0.7, 1.3) });
+export function say(state, text, seconds) {
+  state.message = text;
+  state.messageTimer = seconds;
+}
+
+// One fixed step of the simulation. Input is a plain object:
+// { mx, my, ax, ay, attack, eat, build, placeX, placeY }.
+export function updateWorld(world, input, dt) {
+  const s = world.state;
+  if (s.over) return;
+  s.animTime += dt;
+  if (s.messageTimer > 0) s.messageTimer -= dt;
+
+  // The clock: a day rolls over at timeOfDay 1, and dawn of day 4 is the win.
+  s.timeOfDay += dt / DAY_SECONDS;
+  if (s.timeOfDay >= 1) {
+    s.timeOfDay -= 1;
+    s.day += 1;
+    for (const b of s.bushes) b.berries = BERRIES_PER_BUSH;
+    if (s.day >= WIN_DAY) {
+      s.won = true;
+      s.over = true;
+      s.cause = 'dawn';
+      s.screen = 'won';
+      return;
     }
-    const patches = [];
-    for (let i = 0; i < WORLD_GEN.groundPatches; i += 1) {
-      patches.push({ x: rng.range(40, WORLD.width - 40), y: rng.range(40, WORLD.height - 40), r: rng.range(26, 90), dark: rng.chance(0.5) });
-    }
-    return {
-      day: 1,
-      timeOfDay: 0.06,
-      elapsed: 0,
-      player: {
-        x: WORLD.width / 2,
-        y: WORLD.height / 2,
-        faceX: 0,
-        faceY: 1,
-        health: PLAYER.maxHealth,
-        hunger: PLAYER.maxHunger,
-        warmth: PLAYER.maxWarmth,
-        swing: 0,
-        swingAnim: 0,
-        hurtFlash: 0,
-        wood: 0,
-        stone: 0,
-        berries: 0,
-        meat: 0,
-        moving: false,
-      },
-      trees,
-      rocks,
-      bushes,
-      tufts,
-      patches,
-      structures: [],
-      wolves: [],
-      floats: [],
-      messages: [],
-      stats: { wood: 0, stone: 0, berries: 0, wolves: 0, fires: 0, walls: 0 },
-      over: false,
-      won: false,
-      cause: '',
-      nightSpawned: false,
-    };
   }
 
-  world.state = freshState();
+  // Wolves arrive once per night, more of them each night.
+  if (isNight(s) && s.nightSpawnedDay !== s.day) {
+    s.nightSpawnedDay = s.day;
+    spawnNightWolves(world, s.day + 1);
+    say(s, `Night ${s.day} — wolves are coming. Stay near the fire!`, 4);
+  }
 
-  world.reset = () => {
-    world.state = freshState();
-  };
+  updatePlayer(world, input, dt);
+  updateWolves(world, dt);
 
-  /** A short toast under the HUD, kept to the last three. */
-  world.say = (text) => {
-    const messages = world.state.messages;
-    messages.push({ text, life: 5 });
-    if (messages.length > 3) messages.shift();
-  };
+  // Hunger always falls; an empty belly eats health instead.
+  const p = s.player;
+  p.hunger -= HUNGER_DRAIN * dt;
+  if (p.hunger <= 0) {
+    p.hunger = 0;
+    p.health -= HEALTH_STARVE_DRAIN * dt;
+    s.lastHarm = 'starved';
+  }
 
-  /** A floating "+3 wood" label over the world. */
-  world.float = (x, y, text) => {
-    world.state.floats.push({ x, y, text, life: 1.1 });
-  };
-
-  world.isNight = () => {
-    const t = world.state.timeOfDay;
-    return t >= DAY.nightStart && t < DAY.dawnStart;
-  };
-
-  world.nearFire = (x, y, range) => {
-    for (const s of world.state.structures) {
-      if (s.kind !== 'campfire') continue;
-      if (Math.hypot(x - s.x, y - s.y) < (range ?? BUILD.campfire.warm)) return s;
+  // Warmth falls at night unless a campfire is close; in daylight it recovers.
+  const fire = nearestFire(s, p.x, p.y);
+  if (isNight(s)) {
+    if (fire && fire.d < FIRE_RADIUS) {
+      p.warmth = Math.min(100, p.warmth + WARMTH_FIRE_GAIN * dt);
+    } else {
+      p.warmth -= WARMTH_NIGHT_DRAIN * dt;
     }
-    return null;
-  };
+  } else {
+    p.warmth = Math.min(100, p.warmth + WARMTH_DAY_GAIN * dt);
+  }
+  if (p.warmth <= 0) {
+    p.warmth = 0;
+    p.health -= HEALTH_FREEZE_DRAIN * dt;
+    s.lastHarm = 'frozen';
+  }
 
-  world.step = (dt, input) => {
-    const s = world.state;
-    if (s.over) return 0;
-    let events = 0;
-    const prevTime = s.timeOfDay;
+  // A fed, warm survivor slowly mends.
+  if (p.hunger > 55 && p.warmth > 35 && p.health > 0 && p.health < 100) {
+    p.health = Math.min(100, p.health + HEALTH_REGEN * dt);
+  }
 
-    // The clock: a day rolls over at dawn, and each nightfall brings a wolf pack.
-    s.elapsed += dt;
-    s.timeOfDay += dt / DAY.seconds;
-    if (s.timeOfDay >= 1) {
-      s.timeOfDay -= 1;
-      s.day += 1;
-      s.nightSpawned = false;
-      world.say(`Day ${s.day} — the valley wakes.`);
-      if (s.day >= DAY.winDay) {
-        s.over = true;
-        s.won = true;
-        return EVENT_WIN;
-      }
-    }
-    if (!s.nightSpawned && prevTime < DAY.nightStart && s.timeOfDay >= DAY.nightStart) {
-      s.nightSpawned = true;
-      spawnPack(world, s.day);
-      world.say(`Night ${s.day} — something howls in the dark.`);
-    }
-
-    events |= updatePlayer(world, dt, input);
-    events |= updateWolves(world, dt);
-
-    // Needs: hunger always falls; an empty belly eats health, and the night cold does too.
-    const p = s.player;
-    p.hunger = Math.max(0, p.hunger - PLAYER.hungerDrain * dt);
-    if (p.hunger <= 0) p.health -= PLAYER.starveDamage * dt;
-    const night = world.isNight();
-    const fire = world.nearFire(p.x, p.y);
-    if (night && !fire) p.warmth = Math.max(0, p.warmth - PLAYER.chillDrain * dt);
-    else p.warmth = Math.min(PLAYER.maxWarmth, p.warmth + 6 * dt);
-    if (p.warmth <= 0) p.health -= PLAYER.freezeDamage * dt;
-    if (p.hunger > 60 && p.health > 0) p.health = Math.min(PLAYER.maxHealth, p.health + PLAYER.regen * dt);
-    if (p.hurtFlash > 0) p.hurtFlash -= dt;
-    if (p.swingAnim > 0) p.swingAnim -= dt;
-
-    // Bushes grow their berries back.
-    for (const bush of s.bushes) {
-      if (bush.berries < GATHER.berriesPerBush) {
-        bush.regrow -= dt;
-        if (bush.regrow <= 0) bush.berries = GATHER.berriesPerBush;
-      }
-    }
-
-    // Floating labels and toasts fade out.
-    for (const f of s.floats) f.life -= dt;
-    s.floats = s.floats.filter((f) => f.life > 0);
-    for (const m of s.messages) m.life -= dt;
-    s.messages = s.messages.filter((m) => m.life > 0);
-
-    if (p.health <= 0) {
-      p.health = 0;
-      s.over = true;
-      if (s.cause === '') s.cause = p.hunger <= 0 ? 'Starved in the valley.' : 'The cold and the dark took them.';
-      return events | EVENT_OVER;
-    }
-    return events;
-  };
-
-  return world;
+  if (p.health <= 0) {
+    p.health = 0;
+    s.over = true;
+    s.won = false;
+    s.cause = s.lastHarm || 'slain';
+    s.screen = 'lost';
+  }
 }

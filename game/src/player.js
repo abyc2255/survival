@@ -1,196 +1,172 @@
-// The survivor: walking, swinging the axe, eating, and building. One update moves the
-// player, resolves collisions with the solid things in the valley, and applies one action.
+// The survivor: walking, swinging the axe, eating, and building.
+// Every action here spends the same resources the HUD shows, so a screenshot
+// of the inventory always tells the truth about the game.
+import {
+  WORLD_WIDTH,
+  WORLD_HEIGHT,
+  PLAYER_SPEED,
+  PLAYER_RADIUS,
+  AXE_RANGE,
+  AXE_COOLDOWN,
+  TREE_HITS,
+  ROCK_HITS,
+  WOOD_PER_TREE,
+  STONE_PER_ROCK,
+  BERRIES_PER_BUSH,
+  CAMPFIRE_WOOD,
+  CAMPFIRE_STONE,
+  BARRICADE_WOOD,
+  BUILD_REACH,
+  BERRY_FOOD,
+  BERRY_HEAL,
+  MEAT_FOOD,
+  MEAT_HEAL,
+} from './config.js';
+import { dist, say } from './world.js';
 
-import { BUILD, GATHER, PLAYER, WORLD } from './config.js';
-import { EVENT_BUILD, EVENT_EAT, EVENT_GATHER } from './world.js';
-
-/** The solid circles the player cannot walk through: live trees, rocks and structures. */
-function solids(state) {
-  const out = [];
-  for (const t of state.trees) if (t.alive) out.push({ x: t.x, y: t.y, r: 16 * t.size });
-  for (const r of state.rocks) if (r.alive) out.push({ x: r.x, y: r.y, r: 17 * r.size });
-  for (const s of state.structures) out.push({ x: s.x, y: s.y, r: s.kind === 'campfire' ? 20 : 24 });
-  return out;
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-function pushOut(state, p) {
-  for (const solid of solids(state)) {
-    const dx = p.x - solid.x;
-    const dy = p.y - solid.y;
-    const d = Math.hypot(dx, dy);
-    const min = solid.r + PLAYER.radius - 2;
-    if (d < min && d > 0.001) {
-      p.x = solid.x + (dx / d) * min;
-      p.y = solid.y + (dy / d) * min;
-    }
-  }
-  p.x = Math.max(PLAYER.radius, Math.min(WORLD.width - PLAYER.radius, p.x));
-  p.y = Math.max(PLAYER.radius, Math.min(WORLD.height - PLAYER.radius, p.y));
-}
-
-/** The nearest thing the axe can reach, favouring what the aim points at. */
-function swingTarget(state, p, ax, ay) {
+function nearestChoppable(s, x, y) {
   let best = null;
-  let bestScore = Infinity;
-  const consider = (x, y, range, score, item) => {
-    const dx = x - p.x;
-    const dy = y - p.y;
-    const d = Math.hypot(dx, dy);
-    if (d > range) return;
-    const aim = (dx * ax + dy * ay) / (d || 1);
-    const value = d - Math.max(0, aim) * 40 + score;
-    if (value < bestScore) {
-      bestScore = value;
-      best = item;
+  let bestD = Infinity;
+  const consider = (obj, kind) => {
+    const d = dist(x, y, obj.x, obj.y);
+    if (d < bestD) {
+      bestD = d;
+      best = { obj, kind };
     }
   };
-  for (const t of state.trees) if (t.alive) consider(t.x, t.y, PLAYER.swingRange + 14, 0, { kind: 'tree', ref: t });
-  for (const r of state.rocks) if (r.alive) consider(r.x, r.y, PLAYER.swingRange + 14, 0, { kind: 'rock', ref: r });
-  for (const b of state.bushes) if (b.berries > 0) consider(b.x, b.y, PLAYER.swingRange + 10, 6, { kind: 'bush', ref: b });
-  for (const w of state.wolves) consider(w.x, w.y, PLAYER.swingRange + 10, -10, { kind: 'wolf', ref: w });
-  return best;
+  for (const t of s.trees) if (t.alive) consider(t, 'tree');
+  for (const r of s.rocks) if (r.alive) consider(r, 'rock');
+  for (const b of s.bushes) if (b.berries > 0) consider(b, 'bush');
+  for (const w of s.wolves) consider(w, 'wolf');
+  return best && bestD <= AXE_RANGE ? best : null;
 }
 
-function swing(world, state, p) {
-  const target = swingTarget(state, p, p.faceX, p.faceY);
-  if (!target) return 0;
-  p.swingAnim = 0.28;
-  const item = target.ref;
+function swingAt(world, target) {
+  const s = world.state;
+  const p = s.player;
   if (target.kind === 'tree') {
-    item.hits += 1;
-    world.float(item.x, item.y - 24, 'chop');
-    if (item.hits >= PLAYER.treeHits) {
-      item.alive = false;
-      p.wood += GATHER.woodPerTree;
-      state.stats.wood += GATHER.woodPerTree;
-      world.float(item.x, item.y - 30, `+${GATHER.woodPerTree} wood`);
-      world.say('A pine comes down. Wood for the fire.');
-      return EVENT_GATHER;
+    target.obj.hits += 1;
+    if (target.obj.hits >= TREE_HITS) {
+      target.obj.alive = false;
+      p.wood += WOOD_PER_TREE;
+      s.stats.wood += WOOD_PER_TREE;
+      say(s, `Chopped a pine — +${WOOD_PER_TREE} wood`, 2);
     }
-    return 0;
-  }
-  if (target.kind === 'rock') {
-    item.hits += 1;
-    world.float(item.x, item.y - 24, 'crack');
-    if (item.hits >= PLAYER.rockHits) {
-      item.alive = false;
-      p.stone += GATHER.stonePerRock;
-      state.stats.stone += GATHER.stonePerRock;
-      world.float(item.x, item.y - 30, `+${GATHER.stonePerRock} stone`);
-      world.say('Stone, split clean. Good for a fire ring.');
-      return EVENT_GATHER;
+  } else if (target.kind === 'rock') {
+    target.obj.hits += 1;
+    if (target.obj.hits >= ROCK_HITS) {
+      target.obj.alive = false;
+      p.stone += STONE_PER_ROCK;
+      s.stats.stone += STONE_PER_ROCK;
+      say(s, `Broke a boulder — +${STONE_PER_ROCK} stone`, 2);
     }
-    return 0;
+  } else if (target.kind === 'bush') {
+    p.berries += BERRIES_PER_BUSH;
+    s.stats.berries += BERRIES_PER_BUSH;
+    target.obj.berries = 0;
+    say(s, `Picked berries — +${BERRIES_PER_BUSH}`, 2);
+  } else if (target.kind === 'wolf') {
+    target.obj.health -= 1;
+    target.obj.flash = 0.25;
+    const dx = target.obj.x - p.x;
+    const dy = target.obj.y - p.y;
+    const d = Math.hypot(dx, dy) || 1;
+    target.obj.x += (dx / d) * 26;
+    target.obj.y += (dy / d) * 26;
+    if (target.obj.health <= 0) {
+      target.obj.dead = true;
+      p.meat += 1;
+      s.stats.wolves += 1;
+      say(s, 'Wolf down — +1 meat', 2);
+    }
   }
-  if (target.kind === 'bush') {
-    p.berries += item.berries;
-    state.stats.berries += item.berries;
-    world.float(item.x, item.y - 24, `+${item.berries} berries`);
-    item.berries = 0;
-    item.regrow = GATHER.bushRegrow;
-    return EVENT_GATHER;
-  }
-  // Wolf.
-  item.hp -= 1;
-  item.flash = 0.2;
-  world.float(item.x, item.y - 22, 'hit');
-  if (item.hp <= 0) {
-    item.dead = true;
-    p.meat += GATHER.meatPerWolf;
-    state.stats.wolves += 1;
-    world.float(item.x, item.y - 28, `+${GATHER.meatPerWolf} meat`);
-    world.say('The wolf falls. Meat for the hungry days.');
-    return EVENT_GATHER;
-  }
-  return 0;
 }
 
-function eat(world, state, p, kind) {
-  if (kind === 'berry' && p.berries > 0 && p.hunger < 100) {
-    p.berries -= 1;
-    p.hunger = Math.min(100, p.hunger + GATHER.berryFood);
-    world.float(p.x, p.y - 28, `+${GATHER.berryFood} hunger`);
-    return EVENT_EAT;
+function tryBuild(world, input) {
+  const s = world.state;
+  const p = s.player;
+  const kind = input.build;
+  if (kind !== 'campfire' && kind !== 'barricade') return;
+  const costWood = kind === 'campfire' ? CAMPFIRE_WOOD : BARRICADE_WOOD;
+  const costStone = kind === 'campfire' ? CAMPFIRE_STONE : 0;
+  if (p.wood < costWood || p.stone < costStone) {
+    say(s, kind === 'campfire' ? 'Need 5 wood and 2 stone for a fire' : 'Need 4 wood for a barricade', 2);
+    return;
   }
-  if (kind === 'meat' && p.meat > 0 && p.hunger < 100) {
-    p.meat -= 1;
-    p.hunger = Math.min(100, p.hunger + GATHER.meatFood);
-    world.float(p.x, p.y - 28, `+${GATHER.meatFood} hunger`);
-    return EVENT_EAT;
-  }
-  return 0;
-}
-
-function build(world, state, p, kind, x, y) {
-  const cost = BUILD[kind];
-  const wood = kind === 'campfire' ? cost.wood : cost.wood;
-  const stone = cost.stone ?? 0;
-  if (p.wood < wood || p.stone < stone) {
-    world.say(kind === 'campfire' ? 'A campfire needs 5 wood and 3 stone.' : 'A barricade needs 4 wood.');
-    return 0;
-  }
-  const d = Math.hypot(x - p.x, y - p.y);
-  if (d > BUILD.placeRange) {
-    world.say('Too far — build closer to where you stand.');
-    return 0;
-  }
-  for (const s of state.structures) {
-    if (Math.hypot(x - s.x, y - s.y) < 56) {
-      world.say('No room to build there.');
-      return 0;
+  // The click lands where the player can reach: clamp it to a ring around them.
+  const dx = (input.placeX ?? p.x) - p.x;
+  const dy = (input.placeY ?? p.y) - p.y;
+  const d = Math.hypot(dx, dy) || 1;
+  const reach = Math.min(d, BUILD_REACH);
+  const x = clamp(p.x + (dx / d) * reach, 60, WORLD_WIDTH - 60);
+  const y = clamp(p.y + (dy / d) * reach, 60, WORLD_HEIGHT - 60);
+  for (const st of s.structures) {
+    if (dist(x, y, st.x, st.y) < 70) {
+      say(s, 'Too close to another structure', 2);
+      return;
     }
   }
-  for (const t of state.trees) {
-    if (t.alive && Math.hypot(x - t.x, y - t.y) < 34) {
-      world.say('No room to build there.');
-      return 0;
-    }
-  }
-  p.wood -= wood;
-  p.stone -= stone;
-  state.structures.push({ kind, x, y, lit: kind === 'campfire', flame: 0 });
+  p.wood -= costWood;
+  p.stone -= costStone;
+  s.structures.push({ kind, x, y, built: s.day });
   if (kind === 'campfire') {
-    state.stats.fires += 1;
-    world.say('The campfire catches. Its light keeps the wolves back.');
+    s.stats.fires += 1;
+    say(s, 'Campfire lit — warmth and light through the night', 3);
   } else {
-    state.stats.walls += 1;
-    world.say('Barricade raised. The wolves will have to go around.');
+    s.stats.walls += 1;
+    say(s, 'Barricade raised — wolves must go around', 3);
   }
-  return EVENT_BUILD;
 }
 
-export function updatePlayer(world, dt, input) {
-  const state = world.state;
-  const p = state.player;
-  let events = 0;
-  if (p.swing > 0) p.swing -= dt;
+export function updatePlayer(world, input, dt) {
+  const s = world.state;
+  const p = s.player;
+  if (p.swingTimer > 0) p.swingTimer -= dt;
+  if (p.swing > 0) p.swing = Math.max(0, p.swing - dt * 3);
+  if (p.hurtTimer > 0) p.hurtTimer -= dt;
 
-  // Walk: the input gives a direction; the valley's solid things push back.
-  const mx = input.mx || 0;
-  const my = input.my || 0;
-  const len = Math.hypot(mx, my);
-  p.moving = len > 0.01;
-  if (p.moving) {
-    p.x += (mx / len) * PLAYER.speed * dt;
-    p.y += (my / len) * PLAYER.speed * dt;
-    p.faceX = mx / len;
-    p.faceY = my / len;
-    pushOut(state, p);
-  }
-  // Aim: the mouse sets where the axe swings; keys alone swing where you walk.
-  if (input.ax !== undefined && input.ay !== undefined && (input.ax !== 0 || input.ay !== 0)) {
-    const al = Math.hypot(input.ax, input.ay);
-    p.faceX = input.ax / al;
-    p.faceY = input.ay / al;
+  // Face the aim: the mouse in the browser, the autopilot's target in Node.
+  const ax = input.ax ?? 0;
+  const ay = input.ay ?? -1;
+  if (Math.hypot(ax, ay) > 0.01) {
+    const d = Math.hypot(ax, ay);
+    p.faceX = ax / d;
+    p.faceY = ay / d;
   }
 
-  if (input.attack && p.swing <= 0) {
-    p.swing = PLAYER.swingCooldown;
-    events |= swing(world, state, p);
+  // Walk, clamped to the valley.
+  const mx = input.mx ?? 0;
+  const my = input.my ?? 0;
+  const m = Math.hypot(mx, my);
+  if (m > 0.01) {
+    p.x = clamp(p.x + (mx / m) * PLAYER_SPEED * dt, PLAYER_RADIUS, WORLD_WIDTH - PLAYER_RADIUS);
+    p.y = clamp(p.y + (my / m) * PLAYER_SPEED * dt, PLAYER_RADIUS, WORLD_HEIGHT - PLAYER_RADIUS);
   }
-  if (input.eat) events |= eat(world, state, p, input.eat);
-  if (input.build && input.placeX !== undefined) {
-    events |= build(world, state, p, input.build, input.placeX, input.placeY);
+
+  // Swing the axe at whatever is closest inside its reach.
+  if (input.attack && p.swingTimer <= 0) {
+    p.swingTimer = AXE_COOLDOWN;
+    p.swing = 1;
+    const target = nearestChoppable(s, p.x, p.y);
+    if (target) swingAt(world, target);
   }
-  return events;
+
+  // Eat from the pack.
+  if (input.eat === 'berry' && p.berries > 0) {
+    p.berries -= 1;
+    p.hunger = Math.min(100, p.hunger + BERRY_FOOD);
+    p.health = Math.min(100, p.health + BERRY_HEAL);
+    say(s, 'Ate berries', 1.5);
+  } else if (input.eat === 'meat' && p.meat > 0) {
+    p.meat -= 1;
+    p.hunger = Math.min(100, p.hunger + MEAT_FOOD);
+    p.health = Math.min(100, p.health + MEAT_HEAL);
+    say(s, 'Ate cooked meat', 1.5);
+  }
+
+  if (input.build) tryBuild(world, input);
 }
