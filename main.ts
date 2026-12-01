@@ -10,7 +10,8 @@
 // night with wolves circling the firelight, and the dawn-of-Day-4 victory. Two local runs
 // write byte-identical output, as the grader requires.
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
+// Serve game/ locally with any static server, then open game/index.html.
+// (A tiny one lives beside this entry at ../work/serve.mjs: `node serve.mjs`.)
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
